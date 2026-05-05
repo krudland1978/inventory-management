@@ -2,7 +2,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+
+# In-memory store for restocking orders submitted at runtime
+restocking_orders = []
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -119,6 +123,27 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    total_cost: float
+
+class RestockingOrderCreate(BaseModel):
+    items: List[RestockingItem]
+    total_value: float
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockingItem]
+    total_value: float
+    status: str
+    order_date: str
+    expected_delivery: str
+    lead_time_days: int
 
 # API endpoints
 @app.get("/")
@@ -303,6 +328,68 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 0):
+    """Return low-stock inventory items that fit within the given budget.
+
+    Items where quantity_on_hand < reorder_point are ranked by deficit
+    (largest shortfall first) and greedily selected until the budget is used.
+    """
+    # Find all items below their reorder point and compute deficit
+    candidates = []
+    for item in inventory_items:
+        deficit = item["reorder_point"] - item["quantity_on_hand"]
+        if deficit > 0:
+            total_cost = round(deficit * item["unit_cost"], 2)
+            candidates.append({
+                "sku": item["sku"],
+                "name": item["name"],
+                "quantity": deficit,
+                "unit_cost": item["unit_cost"],
+                "total_cost": total_cost,
+            })
+
+    # Sort by deficit quantity descending (most urgent first)
+    candidates.sort(key=lambda x: x["quantity"], reverse=True)
+
+    # Greedy selection: add items while they fit in the remaining budget
+    selected = []
+    running_cost = 0.0
+    for candidate in candidates:
+        if running_cost + candidate["total_cost"] <= budget:
+            selected.append(candidate)
+            running_cost += candidate["total_cost"]
+
+    return {
+        "items": selected,
+        "total_cost": round(running_cost, 2),
+        "budget": budget,
+    }
+
+@app.post("/api/restocking/orders", response_model=RestockingOrder)
+def create_restocking_order(order_data: RestockingOrderCreate):
+    """Submit a restocking order and store it in memory."""
+    now = datetime.utcnow()
+    order_number = f"RST-{len(restocking_orders) + 1:04d}"
+
+    new_order = {
+        "id": str(len(restocking_orders) + 1),
+        "order_number": order_number,
+        "items": [item.model_dump() for item in order_data.items],
+        "total_value": order_data.total_value,
+        "status": "Processing",
+        "order_date": now.isoformat(),
+        "expected_delivery": (now + timedelta(days=14)).isoformat(),
+        "lead_time_days": 14,
+    }
+    restocking_orders.append(new_order)
+    return new_order
+
+@app.get("/api/restocking/orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Return all submitted restocking orders."""
+    return restocking_orders
 
 if __name__ == "__main__":
     import uvicorn
